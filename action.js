@@ -1,14 +1,16 @@
 import { cp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { basename, join, relative } from 'node:path'
 
 import IGNORE_FIELDS from './ignore-fields.js'
 import IGNORE_FILES from './ignore-files.js'
-import IGNORE_SCRIPTS from './ignore-scripts.js'
+import KEEP_SCRIPTS from './keep-scripts.js'
 
 const TARGET = 'cleaned-project'
 
 function input(name) {
-  return process.env[`INPUT_${name.replace(/-/g, '_').toUpperCase()}`] ?? ''
+  // GitHub builds INPUT_* vars by uppercasing and replacing spaces
+  // with underscores, so `clean-docs` becomes `INPUT_CLEAN-DOCS`.
+  return process.env[`INPUT_${name.replace(/ /g, '_').toUpperCase()}`] ?? ''
 }
 
 function isTrue(value) {
@@ -24,7 +26,7 @@ function isIgnored(name) {
 
 async function copyClean(src, dest) {
   await mkdir(dest, { recursive: true })
-  for (const name of await readdir(src)) {
+  for (let name of await readdir(src)) {
     if (name === TARGET || isIgnored(name)) continue
     await cp(join(src, name), join(dest, name), {
       filter: source => !isIgnored(basename(source)),
@@ -34,16 +36,22 @@ async function copyClean(src, dest) {
 }
 
 function cleanPackageJson(pkg, extraFields) {
-  const out = {}
-  for (const [key, value] of Object.entries(pkg)) {
-    if (IGNORE_FIELDS.includes(key)) continue
-    if (extraFields.includes(key)) continue
+  let out = {}
+  for (let [key, value] of Object.entries(pkg)) {
+    if (IGNORE_FIELDS.includes(key) || extraFields.includes(key)) {
+      console.log(`Removed package.json key ${key}`)
+      continue
+    }
     out[key] = value
   }
   if (out.scripts) {
-    const scripts = {}
-    for (const [name, value] of Object.entries(out.scripts)) {
-      if (!IGNORE_SCRIPTS.includes(name)) scripts[name] = value
+    let scripts = {}
+    for (let [name, value] of Object.entries(out.scripts)) {
+      if (!KEEP_SCRIPTS.includes(name)) {
+        console.log(`Removed package.json key scripts.${name}`)
+      } else {
+        scripts[name] = value
+      }
     }
     if (Object.keys(scripts).length === 0) {
       delete out.scripts
@@ -59,10 +67,10 @@ function cleanPackageJson(pkg, extraFields) {
 }
 
 function trimReadme(md) {
-  const lines = md.split('\n')
-  const out = []
+  let lines = md.split('\n')
+  let out = []
   let started = false
-  for (const line of lines) {
+  for (let line of lines) {
     if (/^#\s/.test(line)) {
       started = true
       out.push(line)
@@ -74,25 +82,101 @@ function trimReadme(md) {
   return out.join('\n').trimEnd() + '\n'
 }
 
-// Strips // and /* */ comments while preserving string and template literals.
+// Builds the browsable README URL from a package.json `repository` field, which
+// may be a shorthand string (`owner/repo`, `github:owner/repo`), a full git URL,
+// or an object with a `url`. Returns null when no owner/repo can be extracted.
+function readmeUrl(repository) {
+  let repoUrl = typeof repository === 'object' ? repository?.url : repository
+  if (!repoUrl) return null
+  let name = repoUrl.match(/[^/:]+\/[^/:]+$/)?.[0]?.replace(/\.git$/, '')
+  return name ? `https://github.com/${name}#readme` : null
+}
+
+// A `/` starts a RegExp literal only when an expression is expected. We
+// approximate that by looking at the last meaningful character already emitted:
+// after a value (identifier, number, `)`, `]`) a `/` is division, otherwise it
+// opens a regex. Keywords like `return` are values syntactically but expect an
+// expression next, so they are listed explicitly.
+const REGEX_KEYWORDS = new Set([
+  'await',
+  'case',
+  'delete',
+  'do',
+  'else',
+  'in',
+  'instanceof',
+  'new',
+  'of',
+  'return',
+  'typeof',
+  'void',
+  'yield'
+])
+
+function regexAllowed(out) {
+  let trimmed = out.replace(/\s+$/, '')
+  if (trimmed === '') return true
+  let word = trimmed.match(/[$\w]+$/)
+  if (word) return REGEX_KEYWORDS.has(word[0])
+  return !/[)\]]$/.test(trimmed)
+}
+
+// Strips // and /* */ comments while preserving string, template, and RegExp
+// literals. A comment that fills a whole line drops the line; a trailing comment
+// drops the whitespace before it, so no blank or dangling lines are left behind.
 function stripComments(code) {
   let out = ''
   let i = 0
   while (i < code.length) {
-    const c = code[i]
-    const next = code[i + 1]
+    let c = code[i]
+    let next = code[i + 1]
     if (c === '/' && next === '/') {
-      const end = code.indexOf('\n', i)
-      i = end === -1 ? code.length : end
+      let nl = code.indexOf('\n', i)
+      let lineStart = out.lastIndexOf('\n') + 1
+      if (out.slice(lineStart).trim() === '') {
+        out = out.slice(0, lineStart)
+        i = nl === -1 ? code.length : nl + 1
+      } else {
+        out = out.replace(/[ \t]+$/, '')
+        i = nl === -1 ? code.length : nl
+      }
     } else if (c === '/' && next === '*') {
-      const end = code.indexOf('*/', i + 2)
-      i = end === -1 ? code.length : end + 2
+      let end = code.indexOf('*/', i + 2)
+      let after = end === -1 ? code.length : end + 2
+      let nl = code.indexOf('\n', after)
+      let lineStart = out.lastIndexOf('\n') + 1
+      let trailing = code.slice(after, nl === -1 ? code.length : nl)
+      if (out.slice(lineStart).trim() === '' && trailing.trim() === '') {
+        out = out.slice(0, lineStart)
+        i = nl === -1 ? code.length : nl + 1
+      } else {
+        out = out.replace(/[ \t]+$/, '')
+        i = after
+      }
+    } else if (c === '/' && regexAllowed(out)) {
+      out += c
+      i++
+      let inClass = false
+      while (i < code.length) {
+        let ch = code[i]
+        out += ch
+        if (ch === '\\') {
+          out += code[i + 1] ?? ''
+          i += 2
+          continue
+        }
+        i++
+        if (ch === '\n') break
+        if (ch === '[') inClass = true
+        else if (ch === ']') inClass = false
+        else if (ch === '/' && !inClass) break
+      }
     } else if (c === '"' || c === "'" || c === '`') {
-      const quote = c
+      let quote = c
       out += c
       i++
       while (i < code.length) {
-        const ch = code[i]
+        let ch = code[i]
         out += ch
         if (ch === '\\') {
           out += code[i + 1] ?? ''
@@ -111,9 +195,9 @@ function stripComments(code) {
 }
 
 async function walkJs(dir) {
-  const files = []
-  for (const entry of await readdir(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name)
+  let files = []
+  for (let entry of await readdir(dir, { withFileTypes: true })) {
+    let full = join(dir, entry.name)
     if (entry.isDirectory()) {
       files.push(...(await walkJs(full)))
     } else if (/\.[cm]?js$/.test(entry.name)) {
@@ -123,35 +207,50 @@ async function walkJs(dir) {
   return files
 }
 
-const cleanDocs = isTrue(input('clean-docs'))
-const cleanComments = isTrue(input('clean-comments'))
-const extraFields = input('fields')
+let cleanDocs = isTrue(input('clean-docs'))
+let cleanComments = isTrue(input('clean-comments'))
+let extraFields = input('fields')
   .split(/[\s,]+/)
   .filter(Boolean)
 
-const src = process.cwd()
-const dest = join(src, TARGET)
+let src = process.cwd()
+let dest = join(src, TARGET)
 
 await rm(dest, { force: true, recursive: true })
 await copyClean(src, dest)
 
-const pkgPath = join(dest, 'package.json')
-const pkg = JSON.parse(await readFile(pkgPath, 'utf8'))
+let pkgPath = join(dest, 'package.json')
+let pkg = JSON.parse(await readFile(pkgPath, 'utf8'))
 await writeFile(
   pkgPath,
   JSON.stringify(cleanPackageJson(pkg, extraFields), null, 2) + '\n'
 )
+console.log(`Cleaned ${relative(dest, pkgPath)}`)
 
 if (cleanDocs) {
-  const readmePath = join(dest, 'README.md')
-  const md = await readFile(readmePath, 'utf8').catch(() => null)
-  if (md !== null) await writeFile(readmePath, trimReadme(md))
+  let readmePath = join(dest, 'README.md')
+  let md = await readFile(readmePath, 'utf8').catch(() => null)
+  if (md !== null) {
+    let trimmed = trimReadme(md)
+    let docsUrl = pkg.homepage || readmeUrl(pkg.repository)
+    if (docsUrl) {
+      trimmed += `\n## Docs\nRead full docs **[here](${docsUrl})**.\n`
+    }
+    if (trimmed !== md) {
+      await writeFile(readmePath, trimmed)
+      console.log('Cleaned README.md to the intro section')
+    }
+  }
 }
 
 if (cleanComments) {
-  for (const file of await walkJs(dest)) {
-    const code = await readFile(file, 'utf8')
-    await writeFile(file, stripComments(code))
+  for (let file of await walkJs(dest)) {
+    let code = await readFile(file, 'utf8')
+    let stripped = stripComments(code)
+    if (stripped !== code) {
+      await writeFile(file, stripped)
+      console.log(`Cleaned comments from ${relative(dest, file)}`)
+    }
   }
 }
 
